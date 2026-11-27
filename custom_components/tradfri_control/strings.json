@@ -15,6 +15,8 @@
       "init": {
         "title": "TRADFRI Control",
         "menu_options": {
+          "pair_device": "Pair a new Zigbee device",
+          "zigbee_devices": "See Zigbee devices",
           "add_link": "Link a button to an entity",
           "remove_links": "Remove links"
         }
@@ -46,20 +48,59 @@
         "data": {
           "links": "Links to remove"
         }
+      },
+      "zigbee_devices": {
+        "title": "Zigbee devices",
+        "description": "Networks available: **{networks}**. {count} device(s) found. A ✅ means it is a remote or button that can be linked.\n\n{devices}"
+      },
+      "pair_device": {
+        "title": "Pair a new Zigbee device",
+        "description": "This opens the pairing window of the Zigbee integration you already use; it doesn't add a radio of its own.\n\n{instructions}\n\n{error}",
+        "data": {
+          "network": "Network",
+          "duration": "Keep pairing open for"
+        }
+      },
+      "paired": {
+        "title": "{name} joined",
+        "description": "**{name}** ({what}) is now on your Zigbee network.",
+        "menu_options": {
+          "link_new_device": "Link its buttons now",
+          "pair_device": "Pair another device",
+          "finish": "Done"
+        }
+      },
+      "pair_timeout": {
+        "title": "Nothing joined",
+        "description": "No new device joined before pairing closed. Check that the device is in pairing mode and close to your coordinator, then try again.",
+        "menu_options": {
+          "pair_device": "Try again",
+          "finish": "Done"
+        }
       }
     },
     "error": {
-      "invalid_action_for_entity": "That action doesn't apply to this kind of entity (for example, brightness only works on lights)."
+      "invalid_action_for_entity": "That action doesn't apply to this kind of entity (for example, brightness only works on lights).",
+      "pairing_failed": "Could not open pairing mode on the Zigbee network."
     },
     "abort": {
       "no_devices": "No IKEA remotes or buttons were found. Add them with ZHA or Zigbee2MQTT first.",
-      "no_links": "There are no links to remove."
+      "no_links": "There are no links to remove.",
+      "no_zigbee_network": "No Zigbee network was found. Set up ZHA, or Zigbee2MQTT with Home Assistant's MQTT integration, first."
+    },
+    "progress": {
+      "waiting_for_device": "Waiting for a device to join…\n\n{instructions}"
     }
   },
   "entity": {
     "event": {
       "button": {
         "name": "Button"
+      }
+    },
+    "switch": {
+      "pairing": {
+        "name": "Pairing mode"
       }
     }
   },
@@ -86,6 +127,32 @@
         "mute": "Mute / unmute",
         "activate": "Activate (scene, script, button, automation)"
       }
+    },
+    "network": {
+      "options": {
+        "zha": "ZHA",
+        "z2m": "Zigbee2MQTT"
+      }
+    }
+  },
+  "services": {
+    "pair": {
+      "name": "Start pairing",
+      "description": "Opens the pairing window on ZHA and/or Zigbee2MQTT so new devices can join.",
+      "fields": {
+        "duration": {
+          "name": "Duration",
+          "description": "How long to keep pairing open, in seconds."
+        },
+        "network": {
+          "name": "Network",
+          "description": "Only open this network. Leave empty for all available networks."
+        }
+      }
+    },
+    "stop_pairing": {
+      "name": "Stop pairing",
+      "description": "Closes the pairing window."
     }
   }
 }

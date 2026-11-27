@@ -4,23 +4,33 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable, Mapping
+from datetime import timedelta
 import logging
 from time import monotonic
 from typing import Any
 
+from dataclasses import dataclass, field
+from datetime import datetime
+
+from homeassistant.components import persistent_notification
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import Context, Event, HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import device_registry as dr, entity_registry as er
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
-from homeassistant.helpers.event import async_track_state_change_event
+from homeassistant.helpers.event import async_call_later, async_track_state_change_event
+from homeassistant.util import dt as dt_util
 
 from .const import (
     CONF_LINKS,
+    DEFAULT_PAIRING_SECONDS,
     DOMAIN,
     DUPLICATE_WINDOW_S,
     EVENT_BUTTON,
+    EVENT_DEVICE_PAIRED,
+    IDENTIFY_GRACE_S,
+    SIGNAL_PAIRING,
     REPEAT_INTERVAL_S,
     REPEAT_MAX_S,
     SIGNAL_BUTTON,
@@ -29,6 +39,8 @@ from .const import (
 )
 from .links import Link, build_call, can_repeat
 from .normalize import is_stop, normalize_action_state, normalize_zha
+from .pairing import NETWORK_NAMES, async_permit_join, available_networks, network_of
+from .models import match_model
 from .recognition import SOURCE_ZHA, Recognized, find_devices
 
 _LOGGER = logging.getLogger(__name__)
@@ -44,6 +56,20 @@ def parse_links(options: Mapping[str, Any]) -> list[Link]:
         else:
             _LOGGER.warning("Ignoring an invalid TRADFRI Control link: %s", raw)
     return out
+
+
+@dataclass
+class PairingSession:
+    """An open pairing window."""
+
+    networks: list[str]
+    seconds: int
+    ends_at: datetime
+    joined: list[str] = field(default_factory=list)  # device registry ids that appeared while open
+    announced: set[str] = field(default_factory=set)
+    result: "asyncio.Future[str | None]" = field(default_factory=lambda: asyncio.get_running_loop().create_future())
+    cancel_timer: Callable[[], None] | None = None
+    grace_timers: dict[str, Callable[[], None]] = field(default_factory=dict)
 
 
 class Manager:
@@ -62,6 +88,7 @@ class Manager:
         self._add_entities: AddEntitiesCallback | None = None
         self._entity_devices: set[str] = set()
         self._logged_unknown: set[tuple[str, str]] = set()
+        self.pairing: PairingSession | None = None
 
     # ───────────────────────── lifecycle ─────────────────────────
 
@@ -72,6 +99,7 @@ class Manager:
         self._unsubscribers.append(self.hass.bus.async_listen(er.EVENT_ENTITY_REGISTRY_UPDATED, self._on_registry_update))
 
     async def async_stop(self) -> None:
+        await self.async_stop_pairing()
         for unsub in self._unsubscribers:
             unsub()
         self._unsubscribers.clear()
@@ -85,8 +113,10 @@ class Manager:
     # ───────────────────────── recognition ─────────────────────────
 
     @callback
-    def _on_registry_update(self, _event: Event) -> None:
+    def _on_registry_update(self, event: Event) -> None:
         self.async_rescan()
+        if self.pairing is not None and event.event_type == dr.EVENT_DEVICE_REGISTRY_UPDATED:
+            self._check_joined(event.data)
 
     @callback
     def async_rescan(self) -> None:
@@ -130,6 +160,125 @@ class Manager:
             self._state_unsub = None
         if watched:
             self._state_unsub = async_track_state_change_event(self.hass, list(watched), self._on_state_change)
+
+    # ───────────────────────── pairing ─────────────────────────
+
+    async def async_start_pairing(self, networks: list[str] | None = None, seconds: int = DEFAULT_PAIRING_SECONDS) -> PairingSession:
+        """Open the pairing window on the given networks (default: every available one)."""
+        available = available_networks(self.hass)
+        chosen = [n for n in (networks or available) if n in available]
+        if not chosen:
+            raise HomeAssistantError("No Zigbee network is available. Set up ZHA or Zigbee2MQTT first.")
+        if self.pairing is not None:
+            await self.async_stop_pairing()
+        opened: list[str] = []
+        errors: list[str] = []
+        for network in chosen:
+            try:
+                await async_permit_join(self.hass, network, seconds)
+                opened.append(network)
+            except HomeAssistantError as err:
+                errors.append(f"{NETWORK_NAMES.get(network, network)}: {err}")
+        if not opened:
+            raise HomeAssistantError("Could not open pairing mode. " + "; ".join(errors))
+        if errors:
+            _LOGGER.warning("Pairing mode is open, but not everywhere: %s", "; ".join(errors))
+        session = PairingSession(networks=opened, seconds=seconds, ends_at=dt_util.utcnow() + timedelta(seconds=seconds))
+        session.cancel_timer = async_call_later(self.hass, seconds, self._pairing_expired)
+        self.pairing = session
+        async_dispatcher_send(self.hass, SIGNAL_PAIRING)
+        return session
+
+    async def async_stop_pairing(self) -> None:
+        """Close the pairing window now."""
+        session = self.pairing
+        if session is None:
+            return
+        self._end_session(session)
+        for network in session.networks:
+            try:
+                await async_permit_join(self.hass, network, 0)
+            except HomeAssistantError as err:
+                _LOGGER.debug("Could not close pairing on %s: %s", network, err)
+
+    @callback
+    def _pairing_expired(self, _now: datetime) -> None:
+        if self.pairing is not None:
+            self.pairing.cancel_timer = None  # it has just fired
+            self._end_session(self.pairing)
+
+    @callback
+    def _end_session(self, session: PairingSession) -> None:
+        if session.cancel_timer:
+            session.cancel_timer()
+            session.cancel_timer = None
+        for cancel in session.grace_timers.values():
+            cancel()
+        session.grace_timers.clear()
+        if not session.result.done():
+            session.result.set_result(None)
+        if self.pairing is session:
+            self.pairing = None
+        async_dispatcher_send(self.hass, SIGNAL_PAIRING)
+
+    async def async_wait_for_device(self) -> str | None:
+        """Wait until a device joins and identifies itself (device registry id), or the window closes (None)."""
+        session = self.pairing
+        if session is None:
+            return None
+        return await asyncio.shield(session.result)
+
+    @callback
+    def _check_joined(self, data: Mapping[str, Any]) -> None:
+        """A device registry change while pairing is open: is it a newly joined Zigbee device?"""
+        session = self.pairing
+        device_id = data.get("device_id")
+        if session is None or not device_id:
+            return
+        device = dr.async_get(self.hass).async_get(device_id)
+        if device is None or network_of(device.identifiers) not in session.networks:
+            return
+        if data.get("action") == "create" and device_id not in session.joined:
+            session.joined.append(device_id)
+            # It will tell us its model in a moment; if it never does, report it anyway.
+            # Must be a @callback: an undecorated callable would be run in a worker thread, where firing events is not allowed.
+            session.grace_timers[device_id] = async_call_later(
+                self.hass, IDENTIFY_GRACE_S, callback(lambda _now, d=device_id: self._announce(d))
+            )
+            async_dispatcher_send(self.hass, SIGNAL_PAIRING)
+        if device_id in session.joined and (device.manufacturer or device.model):
+            self._announce(device_id)
+
+    @callback
+    def _announce(self, device_id: str) -> None:
+        """Tell the user (and automations) that a device joined. Once per device per pairing window."""
+        session = self.pairing
+        device = dr.async_get(self.hass).async_get(device_id)
+        if session is None or device is None or device_id in session.announced:
+            return
+        session.announced.add(device_id)
+        if (cancel := session.grace_timers.pop(device_id, None)) is not None:
+            cancel()
+        model = match_model(device.manufacturer, device.model, device.model_id)
+        name = device.name_by_user or device.name or "New Zigbee device"
+        self.hass.bus.async_fire(
+            EVENT_DEVICE_PAIRED,
+            {"device_id": device_id, "name": name, "manufacturer": device.manufacturer, "model": device.model, "recognized": model.key if model else None},
+        )
+        hint = (
+            f"It is a {model.name}. Open **TRADFRI Control → Configure → Link a button to an entity** to use its buttons."
+            if model
+            else "Rename it and add it to an area in **Settings → Devices & services → Devices**."
+        )
+        persistent_notification.async_create(
+            self.hass,
+            f"**{name}** ({device.manufacturer or 'unknown maker'} {device.model or 'unknown model'}) joined your Zigbee network. {hint}",
+            title="New Zigbee device",
+            notification_id=f"{DOMAIN}_paired_{device_id}",
+        )
+        if not session.result.done():
+            session.result.set_result(device_id)
+        async_dispatcher_send(self.hass, SIGNAL_PAIRING)
 
     # ───────────────────────── incoming presses ─────────────────────────
 

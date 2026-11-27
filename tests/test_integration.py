@@ -68,7 +68,7 @@ async def test_ignores_non_ikea_and_unsupported_devices(hass: HomeAssistant) -> 
     _add_device(hass, zha, domain="zha", ident="aa", manufacturer="Philips", model="SYMFONISK sound remote gen2", name="Not IKEA")
     _add_device(hass, zha, domain="zha", ident="bb", manufacturer="IKEA of Sweden", model="TRADFRI bulb E27 WS opal 980lm", name="A bulb")
     await _setup(hass)
-    assert not [e for e in er.async_get(hass).entities.values() if e.platform == DOMAIN]
+    assert not [e for e in er.async_get(hass).entities.values() if e.platform == DOMAIN and e.domain == "event"]
 
 
 async def test_button_press_fires_event_updates_entity_and_dedupes(hass: HomeAssistant, zha_remote) -> None:
@@ -83,7 +83,7 @@ async def test_button_press_fires_event_updates_entity_and_dedupes(hass: HomeAss
     assert [f["action"] for f in fired] == ["toggle"], "the duplicate frame must be dropped"
     assert fired[0]["model"] == "E2123" and fired[0]["device_id"] == zha_remote.id
 
-    entity_id = next(e.entity_id for e in er.async_get(hass).entities.values() if e.platform == DOMAIN)
+    entity_id = next(e.entity_id for e in er.async_get(hass).entities.values() if e.platform == DOMAIN and e.domain == "event")
     assert hass.states.get(entity_id).attributes["event_type"] == "toggle"
 
     await asyncio.sleep(0.15)  # a deliberate second press is not a duplicate
@@ -104,9 +104,9 @@ async def test_unrecognised_events_are_reported_not_guessed(hass: HomeAssistant,
 
 
 async def test_link_toggles_an_outlet_when_the_button_is_pressed(hass: HomeAssistant, zha_remote) -> None:
-    calls = async_mock_service(hass, "switch", "toggle")
     hass.states.async_set("switch.coffee_machine", "off")
     await _setup(hass, [{"id": "l1", "device_id": zha_remote.id, "button": "toggle", "entity_id": "switch.coffee_machine", "action": "toggle"}])
+    calls = async_mock_service(hass, "switch", "toggle")
     hass.bus.async_fire("zha_event", _zha_event(zha_remote, cluster_id=6, command="toggle"))
     await hass.async_block_till_done()
     assert len(calls) == 1 and calls[0].data == {"entity_id": "switch.coffee_machine"}
@@ -162,10 +162,10 @@ async def test_zigbee2mqtt_style_event_entity_is_recognised(hass: HomeAssistant)
     mqtt.add_to_hass(hass)
     device = _add_device(hass, mqtt, domain="mqtt", ident="zigbee2mqtt_0xabc", manufacturer="IKEA", model="SYMFONISK sound remote, gen 2", model_id="E2123", name="Z2M remote")
     ent = er.async_get(hass).async_get_or_create("event", "mqtt", "0xabc_action", device_id=device.id, suggested_object_id="z2m_remote_action", config_entry=mqtt)
-    calls = async_mock_service(hass, "switch", "toggle")
     hass.states.async_set("switch.fan", "off")
     hass.states.async_set(ent.entity_id, "2026-01-01T00:00:00.000+00:00", {"event_type": "toggle"})
     await _setup(hass, [{"id": "z", "device_id": device.id, "button": "volume_up", "entity_id": "switch.fan", "action": "toggle"}])
+    calls = async_mock_service(hass, "switch", "toggle")
     hass.states.async_set(ent.entity_id, "2026-01-01T00:00:05.000+00:00", {"event_type": "volume_up"})
     await hass.async_block_till_done()
     assert len(calls) == 1
@@ -173,18 +173,18 @@ async def test_zigbee2mqtt_style_event_entity_is_recognised(hass: HomeAssistant)
 
 async def test_device_added_later_gets_its_entity(hass: HomeAssistant) -> None:
     await _setup(hass)
-    assert not [e for e in er.async_get(hass).entities.values() if e.platform == DOMAIN]
+    assert not [e for e in er.async_get(hass).entities.values() if e.platform == DOMAIN and e.domain == "event"]
     zha = MockConfigEntry(domain="zha", title="ZHA")
     zha.add_to_hass(hass)
     _add_device(hass, zha, domain="zha", ident="new", manufacturer="IKEA of Sweden", model="TRADFRI on/off switch", name="Late switch")
     await hass.async_block_till_done()
-    assert [e for e in er.async_get(hass).entities.values() if e.platform == DOMAIN]
+    assert [e for e in er.async_get(hass).entities.values() if e.platform == DOMAIN and e.domain == "event"]
 
 
 async def test_unloads_cleanly_and_stops_listening(hass: HomeAssistant, zha_remote) -> None:
-    calls = async_mock_service(hass, "switch", "toggle")
     hass.states.async_set("switch.x", "off")
     entry = await _setup(hass, [{"id": "l", "device_id": zha_remote.id, "button": "toggle", "entity_id": "switch.x", "action": "toggle"}])
+    calls = async_mock_service(hass, "switch", "toggle")
     assert await hass.config_entries.async_unload(entry.entry_id)
     hass.bus.async_fire("zha_event", _zha_event(zha_remote, cluster_id=6, command="toggle"))
     await hass.async_block_till_done()
@@ -199,13 +199,13 @@ async def test_a_missing_target_entity_does_not_crash(hass: HomeAssistant, zha_r
 
 
 async def test_malformed_stored_links_are_dropped_individually(hass: HomeAssistant, zha_remote, caplog) -> None:
-    calls = async_mock_service(hass, "switch", "toggle")
     hass.states.async_set("switch.ok", "off")
     await _setup(hass, [
         {"nonsense": True},
         {"id": "bad", "device_id": zha_remote.id, "button": "toggle", "entity_id": "switch.ok", "action": "brightness_up"},  # wrong domain for action
         {"id": "good", "device_id": zha_remote.id, "button": "toggle", "entity_id": "switch.ok", "action": "toggle"},
     ])
+    calls = async_mock_service(hass, "switch", "toggle")
     hass.bus.async_fire("zha_event", _zha_event(zha_remote, cluster_id=6, command="toggle"))
     await hass.async_block_till_done()
     assert len(calls) == 1

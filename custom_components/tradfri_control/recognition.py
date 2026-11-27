@@ -8,6 +8,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers import device_registry as dr
 
 from .models import IkeaModel, match_model
+from .pairing import NETWORK_Z2M, NETWORK_ZHA, network_of
 
 SOURCE_ZHA = "zha"
 SOURCE_Z2M = "z2m"
@@ -26,12 +27,8 @@ class Recognized:
 
 
 def _source(identifiers: set[tuple[str, str]]) -> str:
-    domains = {domain for domain, _ in identifiers}
-    if "zha" in domains:
-        return SOURCE_ZHA
-    if "mqtt" in domains:  # Zigbee2MQTT devices are created by the MQTT integration
-        return SOURCE_Z2M
-    return SOURCE_OTHER
+    network = network_of(identifiers)  # Zigbee2MQTT devices are created by the MQTT integration
+    return {NETWORK_ZHA: SOURCE_ZHA, NETWORK_Z2M: SOURCE_Z2M}.get(network or "", SOURCE_OTHER)
 
 
 def find_devices(hass: HomeAssistant) -> dict[str, Recognized]:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 import uuid
 
@@ -9,6 +10,7 @@ import voluptuous as vol
 
 from homeassistant.config_entries import ConfigFlow, ConfigFlowResult, OptionsFlow
 from homeassistant.core import callback
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.selector import (
     BooleanSelector,
     EntitySelector,
@@ -22,10 +24,19 @@ from homeassistant.helpers.selector import (
     SelectSelectorMode,
 )
 
-from .const import CONF_LINKS, DOMAIN
+from .const import CONF_LINKS, DEFAULT_PAIRING_SECONDS, DOMAIN, MAX_PAIRING_SECONDS
 from .links import ACTIONS, DEFAULT_STEP, TARGET_DOMAINS, Link
+from .pairing import NETWORK_NAMES, available_networks, zigbee_devices
 from .recognition import find_devices
 from .runtime import parse_links
+
+
+PAIRING_INSTRUCTIONS = (
+    "Put the device in pairing mode, close to your Zigbee coordinator. Typical methods: "
+    "**remotes and buttons**: press the small pairing button 4 times quickly (the LED flashes red); "
+    "**bulbs**: switch the power off and on 6 times; **outlets**: hold the pairing button for about 5 seconds. "
+    "Battery remotes fall asleep within seconds, so keep tapping a normal button on them until this page moves on."
+)
 
 
 class TradfriControlConfigFlow(ConfigFlow, domain=DOMAIN):
@@ -49,9 +60,132 @@ class TradfriOptionsFlow(OptionsFlow):
 
     def __init__(self) -> None:
         self._device_id: str | None = None
+        self._task: asyncio.Task[str | None] | None = None
+        self._found_device: str | None = None
+        self._pairing_open = False
+
+    @property
+    def _manager(self):
+        return self.config_entry.runtime_data
+
+    @callback
+    def async_remove(self) -> None:
+        """The dialog was closed: don't leave the network open for new devices."""
+        if self._task is not None:
+            self._task.cancel()
+        if self._pairing_open:
+            self.hass.async_create_task(self._manager.async_stop_pairing())
 
     async def async_step_init(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
-        return self.async_show_menu(step_id="init", menu_options=["add_link", "remove_links"])
+        return self.async_show_menu(
+            step_id="init", menu_options=["pair_device", "zigbee_devices", "add_link", "remove_links"]
+        )
+
+    # ───────────── see Zigbee devices ─────────────
+
+    async def async_step_zigbee_devices(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        if user_input is not None:
+            return self.async_create_entry(data=dict(self.config_entry.options))
+        recognized = find_devices(self.hass)
+        networks = available_networks(self.hass)
+        lines = []
+        for d in zigbee_devices(self.hass):
+            what = f"{d.manufacturer} {d.model}".strip() or "unknown model"
+            tag = f" ✅ {recognized[d.device_id].model.name}" if d.device_id in recognized else ""
+            lines.append(f"- **{d.name}**: {what} · {NETWORK_NAMES[d.network]}{tag}")
+        return self.async_show_form(
+            step_id="zigbee_devices",
+            data_schema=vol.Schema({}),
+            description_placeholders={
+                "networks": ", ".join(NETWORK_NAMES[n] for n in networks) or "none found",
+                "devices": "\n".join(lines) or "No Zigbee devices found yet.",
+                "count": str(len(lines)),
+            },
+        )
+
+    # ───────────── pair a new device ─────────────
+
+    async def async_step_pair_device(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        networks = available_networks(self.hass)
+        if not networks:
+            return self.async_abort(reason="no_zigbee_network")
+        errors: dict[str, str] = {}
+        placeholders = {"instructions": PAIRING_INSTRUCTIONS, "error": ""}
+        if user_input is not None:
+            choice = user_input.get("network", "all")
+            chosen = networks if choice == "all" else [choice]
+            try:
+                await self._manager.async_start_pairing(chosen, int(user_input.get("duration", DEFAULT_PAIRING_SECONDS)))
+            except HomeAssistantError as err:
+                errors["base"] = "pairing_failed"
+                placeholders["error"] = str(err)
+            else:
+                self._pairing_open = True
+                return await self.async_step_pairing()
+        fields: dict[Any, Any] = {}
+        if len(networks) > 1:
+            fields[vol.Required("network", default="all")] = SelectSelector(
+                SelectSelectorConfig(
+                    options=[SelectOptionDict(value="all", label="All networks"), *(SelectOptionDict(value=n, label=NETWORK_NAMES[n]) for n in networks)],
+                    mode=SelectSelectorMode.DROPDOWN,
+                )
+            )
+        fields[vol.Required("duration", default=DEFAULT_PAIRING_SECONDS)] = NumberSelector(
+            NumberSelectorConfig(min=30, max=MAX_PAIRING_SECONDS, step=1, mode=NumberSelectorMode.SLIDER, unit_of_measurement="s")
+        )
+        return self.async_show_form(
+            step_id="pair_device", data_schema=vol.Schema(fields), errors=errors, description_placeholders=placeholders
+        )
+
+    async def async_step_pairing(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        if self._task is None:
+            self._task = self.hass.async_create_background_task(self._manager.async_wait_for_device(), "tradfri_control wait for device")
+        if not self._task.done():
+            return self.async_show_progress(
+                step_id="pairing",
+                progress_action="waiting_for_device",
+                progress_task=self._task,
+                description_placeholders={"instructions": PAIRING_INSTRUCTIONS},
+            )
+        try:
+            self._found_device = self._task.result()
+        except asyncio.CancelledError:
+            self._found_device = None
+        self._task = None
+        return self.async_show_progress_done(next_step_id="paired" if self._found_device else "pair_timeout")
+
+    async def async_step_paired(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        recognized = find_devices(self.hass).get(self._found_device or "")
+        device = next((d for d in zigbee_devices(self.hass) if d.device_id == self._found_device), None)
+        options = ["pair_device", "finish"]
+        if recognized is not None:
+            options.insert(0, "link_new_device")
+        return self.async_show_menu(
+            step_id="paired",
+            menu_options=options,
+            description_placeholders={
+                "name": device.name if device else "The new device",
+                "what": recognized.model.name if recognized else (f"{device.manufacturer} {device.model}".strip() if device else ""),
+            },
+        )
+
+    async def async_step_pair_timeout(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        self._pairing_open = False
+        return self.async_show_menu(step_id="pair_timeout", menu_options=["pair_device", "finish"])
+
+    async def async_step_link_new_device(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        await self._stop_pairing()
+        self._device_id = self._found_device
+        return await self.async_step_link_details()
+
+    async def async_step_finish(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        await self._stop_pairing()
+        return self.async_create_entry(data=dict(self.config_entry.options))
+
+    async def _stop_pairing(self) -> None:
+        if self._pairing_open:
+            self._pairing_open = False
+            await self._manager.async_stop_pairing()
 
     # ───────────── add ─────────────
 

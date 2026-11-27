@@ -19,3 +19,12 @@ SIGNAL_BUTTON = f"{DOMAIN}_button_{{device_id}}"
 SIGNAL_DEVICES_CHANGED = f"{DOMAIN}_devices_changed"
 
 UNRECOGNIZED = "unrecognized"
+
+# ── pairing ──
+EVENT_DEVICE_PAIRED = f"{DOMAIN}_device_paired"
+SIGNAL_PAIRING = f"{DOMAIN}_pairing_changed"
+DEFAULT_PAIRING_SECONDS = 120
+MAX_PAIRING_SECONDS = 254  # the limit of Zigbee's permit-join request
+# A joining device shows up in the registry before it has told us what it is; give it this long, then report it anyway.
+IDENTIFY_GRACE_S = 20
+Z2M_BASE_TOPIC = "zigbee2mqtt"
