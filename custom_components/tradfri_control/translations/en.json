@@ -1,0 +1,91 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "TRADFRI Control",
+        "description": "Recognises IKEA remotes and buttons that are already added through ZHA or Zigbee2MQTT, and lets you link their buttons to lights, outlets and other entities. There is nothing to configure now; add links afterwards with this integration's Configure button."
+      }
+    },
+    "abort": {
+      "single_instance_allowed": "TRADFRI Control is already set up."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "TRADFRI Control",
+        "menu_options": {
+          "add_link": "Link a button to an entity",
+          "remove_links": "Remove links"
+        }
+      },
+      "add_link": {
+        "title": "Choose the remote",
+        "description": "Only IKEA remotes and buttons found in ZHA or Zigbee2MQTT are listed.",
+        "data": {
+          "device_id": "Remote or button"
+        }
+      },
+      "link_details": {
+        "title": "Link {device}",
+        "description": "Choose a button and what it should do. Holding a dimming button can repeat the action until you let go.",
+        "data": {
+          "button": "Button",
+          "entity_id": "Entity to control",
+          "action": "Action",
+          "step": "Step size",
+          "repeat": "Repeat while held"
+        },
+        "data_description": {
+          "step": "How far each press or repeat moves a light's brightness or colour temperature, or a fan's speed, in percent.",
+          "repeat": "Only for dimming, colour temperature, fan speed and volume."
+        }
+      },
+      "remove_links": {
+        "title": "Remove links",
+        "data": {
+          "links": "Links to remove"
+        }
+      }
+    },
+    "error": {
+      "invalid_action_for_entity": "That action doesn't apply to this kind of entity (for example, brightness only works on lights)."
+    },
+    "abort": {
+      "no_devices": "No IKEA remotes or buttons were found. Add them with ZHA or Zigbee2MQTT first.",
+      "no_links": "There are no links to remove."
+    }
+  },
+  "entity": {
+    "event": {
+      "button": {
+        "name": "Button"
+      }
+    }
+  },
+  "selector": {
+    "action": {
+      "options": {
+        "toggle": "Toggle",
+        "turn_on": "Turn on",
+        "turn_off": "Turn off",
+        "brightness_up": "Brighter",
+        "brightness_down": "Dimmer",
+        "color_temp_warmer": "Warmer light",
+        "color_temp_cooler": "Cooler light",
+        "fan_faster": "Fan faster",
+        "fan_slower": "Fan slower",
+        "open": "Open",
+        "close": "Close",
+        "stop": "Stop",
+        "play_pause": "Play / pause",
+        "next_track": "Next track",
+        "previous_track": "Previous track",
+        "volume_up": "Volume up",
+        "volume_down": "Volume down",
+        "mute": "Mute / unmute",
+        "activate": "Activate (scene, script, button, automation)"
+      }
+    }
+  }
+}

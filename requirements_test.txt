@@ -1,0 +1,4 @@
+# Home Assistant's official test harness (pins a matching Home Assistant)
+pytest-homeassistant-custom-component
+# The real IKEA quirks that the button translation is verified against
+zha-quirks
